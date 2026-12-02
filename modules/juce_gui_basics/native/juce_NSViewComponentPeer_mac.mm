@@ -2246,13 +2246,10 @@ private:
             {
                 auto* recent = manager->getModalComponent (0);
 
+                // a modal window keeps its normal level: NSModalPanelWindowLevel put it over other apps' windows too
+                // (it should be over its own app's windows only; JUCE brings a modal one in front of those)
                 if (recent == &component || component.isParentOf (recent))
-                {
-                    if (! storedLevel.has_value())
-                        storedLevel = [window level];
-
-                    return NSModalPanelWindowLevel;
-                }
+                    return {};
             }
 
             return std::exchange (storedLevel, {});
