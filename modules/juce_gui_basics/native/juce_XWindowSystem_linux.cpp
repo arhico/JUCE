@@ -3747,6 +3747,21 @@ void XWindowSystem::handleKeyPressEvent (LinuxComponentPeer* peer, XKeyEvent& ke
         if (keyCode < 0x20)
             keyCode = (int) X11Symbols::getInstance()->xkbKeycodeToKeysym (display, (::KeyCode) keyEvent.keycode, 0,
                                                                            ModifierKeys::getCurrentModifiers().isShiftDown() ? 1 : 0);
+        else if (keyCode > 0x7f)
+        {
+            // a non-Latin layout (Cyrillic, Greek, ...): the key's code is the first Latin symbol among the layout's
+            // groups, so shortcuts follow the key's place, as on macOS and Windows (the text character stays the layout's)
+            for (int group = 0; group < 4; ++group)
+            {
+                const auto latin = (int) X11Symbols::getInstance()->xkbKeycodeToKeysym (display, (::KeyCode) keyEvent.keycode, group,
+                                                                                        ModifierKeys::getCurrentModifiers().isShiftDown() ? 1 : 0);
+                if (latin > 0x20 && latin < 0x7f)
+                {
+                    keyCode = latin;
+                    break;
+                }
+            }
+        }
 
         keyDownChange = (sym != NoSymbol) && ! updateKeyModifiersFromSym (sym, true);
     }
