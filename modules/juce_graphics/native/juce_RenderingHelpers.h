@@ -32,6 +32,10 @@
   ==============================================================================
 */
 
+#if JUCE_USE_SSE_INTRINSICS
+ #include <emmintrin.h>
+#endif
+
 namespace juce
 {
     struct GraphicsFontHelpers
@@ -1049,6 +1053,52 @@ namespace EdgeTableFillers
             {
                 memcpy ((void*) dest, src, (size_t) (width * srcStride));
                 return;
+            }
+
+            if constexpr (std::is_same_v<DestPixelType, PixelARGB> && std::is_same_v<SrcPixelType, PixelRGB>)
+            {
+                // an opaque image onto an ARGB one (e.g. the X11 window's): a straight loop, no per-pixel branch
+                if (destPixelStrideIsPixelSize && srcPixelStrideIsPixelSize && blendMode == BlendMode::sourceOver)
+                {
+                   #if JUCE_LITTLE_ENDIAN && ! (JUCE_ANDROID || JUCE_MAC || JUCE_IOS)
+                    // the RGB pixel's bytes the ARGB one's first three: a 4-byte load, the alpha set (the last pixel
+                    // apart: never read past the row)
+                    auto* s = reinterpret_cast<const uint8*> (src);
+                    auto* d = reinterpret_cast<uint8*> (dest);
+                    int i = 0;
+
+                   #if JUCE_USE_SSE_INTRINSICS
+                    // four pixels a step (SSE2): pixel k's bytes shifted k bytes up to its place, masked (16 bytes read,
+                    // 12 used: never past the row)
+                    const auto alpha = _mm_set1_epi32 ((int) 0xff000000u);
+                    const auto m0 = _mm_setr_epi32 (0x00ffffff, 0, 0, 0), m1 = _mm_slli_si128 (m0, 4),
+                               m2 = _mm_slli_si128 (m0, 8), m3 = _mm_slli_si128 (m0, 12);
+
+                    for (; i + 6 <= width; i += 4)
+                    {
+                        const auto a = _mm_loadu_si128 (reinterpret_cast<const __m128i*> (s + i * 3));
+                        const auto p = _mm_or_si128 (_mm_or_si128 (_mm_and_si128 (a, m0), _mm_and_si128 (_mm_slli_si128 (a, 1), m1)),
+                                                     _mm_or_si128 (_mm_and_si128 (_mm_slli_si128 (a, 2), m2), _mm_and_si128 (_mm_slli_si128 (a, 3), m3)));
+                        _mm_storeu_si128 (reinterpret_cast<__m128i*> (d + i * 4), _mm_or_si128 (p, alpha));
+                    }
+                   #endif
+
+                    for (; i < width - 1; ++i)
+                    {
+                        uint32 v;
+                        memcpy (&v, s + i * 3, 4);
+                        v |= 0xff000000u;
+                        memcpy (d + i * 4, &v, 4);
+                    }
+
+                    dest[width - 1].set (src[width - 1]);
+                   #else
+                    for (int i = 0; i < width; ++i)
+                        dest[i].setARGB (255, src[i].getRed(), src[i].getGreen(), src[i].getBlue());
+                   #endif
+
+                    return;
+                }
             }
 
             if (destPixelStrideIsPixelSize)
