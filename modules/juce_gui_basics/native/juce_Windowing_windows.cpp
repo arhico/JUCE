@@ -5289,6 +5289,7 @@ public:
     explicit D2DRenderContext (HWNDComponentPeer& peerIn)
         : peer (peerIn)
     {
+        listenForPresentReady();
     }
 
     const char* getName() const override { return name; }
@@ -5301,6 +5302,7 @@ public:
         {
             direct2DContext.reset();
             direct2DContext = getContextForPeer (peer);
+            listenForPresentReady();
         }
 
         if (direct2DContext->supportsTransparency())
@@ -5355,7 +5357,18 @@ private:
         virtual bool supportsTransparency() const = 0;
         virtual void updateAlpha() = 0;
         virtual Direct2DMetrics::Ptr getMetrics() const = 0;
+        virtual void setOnPresentReady (std::function<void()>) {}
     };
+
+    // A frame refused for the swap chain: painted when it signals, not at the next vblank
+    void listenForPresentReady()
+    {
+        direct2DContext->setOnPresentReady ([this]
+        {
+            if (std::exchange (schedulePaintOnVblank, false))
+                handleDirect2DPaint();
+        });
+    }
 
     /** This is a D2D context that uses a swap chain for presentation.
         D2D contexts that use a swapchain can be made transparent using DirectComposition, but this
@@ -5419,6 +5432,11 @@ private:
         Direct2DMetrics::Ptr getMetrics() const override
         {
             return ctx.metrics;
+        }
+
+        void setOnPresentReady (std::function<void()> fn) override
+        {
+            ctx.onPresentReady = std::move (fn);
         }
 
     private:

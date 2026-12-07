@@ -162,6 +162,10 @@ public:
         return didWait;
     }
 
+    // The frame-latency object, waited on elsewhere (a registered wait): its signal taken there
+    HANDLE getEvent() const { return event.get(); }
+    void setPresentReady() { didWait = true; }
+
     void didPresent()
     {
         didWait = false;
@@ -288,6 +292,7 @@ struct Direct2DHwndContext::HwndPimpl : public Pimpl
 {
 private:
     HWND hwnd;
+    Direct2DHwndContext& hwndOwner;
     SwapChain swap;
     ComSmartPtr<ID2D1DeviceContext1> deviceContext;
     std::optional<CompositionTree> compositionTree;
@@ -334,6 +339,7 @@ private:
 
     void teardown() override
     {
+        disarmPresentWait();
         compositionTree.reset();
         deviceContext = nullptr;
         swap = {};
@@ -354,12 +360,83 @@ private:
         if (Time::highResolutionTicksToSeconds (now - lastFinishFrameTicks) < 0.001)
             return false;
 
-        bool ready = Pimpl::checkPaintReady();
-        ready &= swap.canPaint();
-        ready &= swap.canPresent();
-        ready &= compositionTree.has_value();
+        if (! (Pimpl::checkPaintReady() && swap.canPaint() && compositionTree.has_value()))
+            return false;
+
+        // A wait armed: its signal (if come) is the swap chain's, no polling meanwhile
+        if (presentWaitHandle != nullptr && presentWait->signalled.load())
+            disarmPresentWait();
+
+        const bool ready = presentWaitHandle == nullptr && swap.canPresent();
+
+        // Refused for the swap chain alone: painted when it signals (often mid-frame), not at the next vblank (~30 fps)
+        if (! ready && presentWaitHandle == nullptr)
+            armPresentWait();
 
         return ready;
+    }
+
+    // The swap chain's frame-latency wait off the message thread: a registered wait, its signal kept here
+    struct PresentWait
+    {
+        std::atomic<bool> signalled { false };
+        WeakReference<HwndPimpl> owner;
+    };
+
+    std::unique_ptr<PresentWait> presentWait;
+    HANDLE presentWaitHandle = nullptr;
+
+    static void CALLBACK presentWaitCallback (void* context, BOOLEAN)
+    {
+        auto* wait = static_cast<PresentWait*> (context);
+        wait->signalled = true;
+
+        MessageManager::callAsync ([owner = wait->owner]
+        {
+            if (auto* p = owner.get())
+                p->handlePresentReady();
+        });
+    }
+
+    void armPresentWait()
+    {
+        if (swap.getEvent() == nullptr)
+            return;
+
+        if (presentWait == nullptr)
+        {
+            presentWait = std::make_unique<PresentWait>();
+            presentWait->owner = this;
+        }
+
+        presentWait->signalled = false;
+
+        if (! RegisterWaitForSingleObject (&presentWaitHandle, swap.getEvent(), presentWaitCallback,
+                                           presentWait.get(), INFINITE, WT_EXECUTEONLYONCE))
+            presentWaitHandle = nullptr;
+    }
+
+    // The wait unregistered (its callback finished), its signal given to the swap chain
+    void disarmPresentWait()
+    {
+        if (presentWaitHandle == nullptr)
+            return;
+
+        UnregisterWaitEx (std::exchange (presentWaitHandle, nullptr), INVALID_HANDLE_VALUE);
+
+        if (presentWait->signalled.exchange (false))
+            swap.setPresentReady();
+    }
+
+    void handlePresentReady()
+    {
+        if (presentWaitHandle == nullptr || ! presentWait->signalled.load())
+            return;
+
+        disarmPresentWait();
+
+        if (hwndOwner.onPresentReady != nullptr)
+            hwndOwner.onPresentReady();
     }
 
     void present()
@@ -410,11 +487,15 @@ private:
 public:
     HwndPimpl (Direct2DHwndContext& ownerIn, HWND hwndIn)
         : Pimpl (ownerIn),
-          hwnd (hwndIn)
+          hwnd (hwndIn),
+          hwndOwner (ownerIn)
     {
     }
 
-    ~HwndPimpl() override = default;
+    ~HwndPimpl() override
+    {
+        disarmPresentWait();
+    }
 
     void handleShowWindow()
     {

@@ -47,6 +47,11 @@ public:
 
     Image createSnapshot() const override;
 
+    /** Called on the message thread when a frame refused because the swap chain wasn't ready
+        can now be painted (the swap chain signalled between vblanks).
+    */
+    std::function<void()> onPresentReady;
+
 private:
     struct HwndPimpl;
     std::unique_ptr<HwndPimpl> pimpl;
