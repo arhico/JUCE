@@ -73,6 +73,11 @@ public:
     virtual void addTransform (const AffineTransform&) = 0;
     virtual float getPhysicalPixelScaleFactor() const = 0;
 
+    /** The transform from user space to the device's pixels, if this context can tell
+        (the software renderer can); none otherwise.
+    */
+    virtual std::optional<AffineTransform> getTransformToDevice() const { return {}; }
+
     virtual bool clipToRectangle (const Rectangle<int>&) = 0;
     virtual bool clipToRectangleList (const RectangleList<int>&) = 0;
     virtual void excludeClipRectangle (const Rectangle<int>&) = 0;

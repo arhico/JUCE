@@ -71,6 +71,7 @@ public:
     void setOrigin (Point<int> o) override;
     void addTransform (const AffineTransform& t) override;
     float getPhysicalPixelScaleFactor() const override;
+    std::optional<AffineTransform> getTransformToDevice() const override;
     bool clipRegionIntersects (const Rectangle<int>& r) override;
     bool clipToRectangle (const Rectangle<int>& r) override;
     bool clipToRectangleList (const RectangleList<int>& r) override;

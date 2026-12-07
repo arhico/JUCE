@@ -2933,6 +2933,7 @@ public:
     void setOrigin (Point<int> o)                                            override { stack->transform.setOrigin (o); }
     void addTransform (const AffineTransform& t)                             override { stack->transform.addTransform (t); }
     float getPhysicalPixelScaleFactor() const                                override { return stack->transform.getPhysicalPixelScaleFactor(); }
+    std::optional<AffineTransform> getTransformToDevice() const              override { return stack->transform.getTransform(); }
     bool clipRegionIntersects (const Rectangle<int>& r)                      override { return stack->clipRegionIntersects (r); }
     bool clipToRectangle (const Rectangle<int>& r)                           override { return stack->clipToRectangle (r); }
     bool clipToRectangleList (const RectangleList<int>& r)                   override { return stack->clipToRectangleList (r); }

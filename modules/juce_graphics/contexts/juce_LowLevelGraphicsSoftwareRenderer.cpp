@@ -97,6 +97,11 @@ float LowLevelGraphicsSoftwareRenderer::getPhysicalPixelScaleFactor() const
     return impl->getPhysicalPixelScaleFactor();
 }
 
+std::optional<AffineTransform> LowLevelGraphicsSoftwareRenderer::getTransformToDevice() const
+{
+    return impl->getTransformToDevice();
+}
+
 bool LowLevelGraphicsSoftwareRenderer::clipRegionIntersects (const Rectangle<int>& r)
 {
     return impl->clipRegionIntersects (r);
