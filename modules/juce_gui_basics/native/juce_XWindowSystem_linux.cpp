@@ -105,6 +105,8 @@ XWindowSystemUtilities::Atoms::Atoms (::Display* display)
     protocolList [TAKE_FOCUS]    = getCreating (display, "WM_TAKE_FOCUS");
     protocolList [DELETE_WINDOW] = getCreating (display, "WM_DELETE_WINDOW");
     protocolList [PING]          = getCreating (display, "_NET_WM_PING");
+    protocolList [SYNC_REQUEST]  = getCreating (display, "_NET_WM_SYNC_REQUEST");
+    syncRequestCounter           = getCreating (display, "_NET_WM_SYNC_REQUEST_COUNTER");
     changeState                  = getCreating (display, "WM_CHANGE_STATE");
     state                        = getIfExists (display, "WM_STATE");
     userTime                     = getCreating (display, "_NET_WM_USER_TIME");
@@ -1692,8 +1694,24 @@ static int getAllEventsMask (bool ignoresMouseClicks)
     auto pid = (unsigned long) getpid();
     xchangeProperty (windowH, atoms.pid, XA_CARDINAL, 32, &pid, 1);
 
-    // Set window manager protocols
-    xchangeProperty (windowH, atoms.protocols, XA_ATOM, 32, atoms.protocolList, 2);
+    // Set window manager protocols. With _NET_WM_SYNC_REQUEST the window manager shows a resized
+    // window only once its new frame is drawn, instead of an empty (black) window meanwhile.
+    Atom protocolsToSet[] { atoms.protocolList[XWindowSystemUtilities::Atoms::TAKE_FOCUS],
+                            atoms.protocolList[XWindowSystemUtilities::Atoms::DELETE_WINDOW],
+                            atoms.protocolList[XWindowSystemUtilities::Atoms::SYNC_REQUEST] };
+    auto numProtocols = 2;
+
+    if (syncAvailable && parentToAddTo == 0)
+    {
+        if (auto counter = X11Symbols::getInstance()->xSyncCreateCounter (display, XSyncValue { 0, 0 }))
+        {
+            peer->syncCounter = counter;
+            xchangeProperty (windowH, atoms.syncRequestCounter, XA_CARDINAL, 32, &counter, 1);
+            numProtocols = 3;
+        }
+    }
+
+    xchangeProperty (windowH, atoms.protocols, XA_ATOM, 32, protocolsToSet, numProtocols);
 
     // Set drag and drop flags
     xchangeProperty (windowH, atoms.XdndTypeList, XA_ATOM, 32, atoms.allowedMimeTypes, numElementsInArray (atoms.allowedMimeTypes));
@@ -1733,6 +1751,9 @@ void XWindowSystem::destroyWindow (::Window windowH)
     XWindowSystemUtilities::ScopedXLock xLock;
 
     peer->clearWindowAssociation();
+
+    if (peer->syncCounter != 0)
+        X11Symbols::getInstance()->xSyncDestroyCounter (display, std::exchange (peer->syncCounter, XSyncCounter {}));
 
     X11Symbols::getInstance()->xDestroyWindow (display, windowH);
 
@@ -3529,6 +3550,12 @@ bool XWindowSystem::initialiseXDisplay()
 
     atoms = XWindowSystemUtilities::Atoms (display);
 
+    {
+        int eventBase = 0, errorBase = 0, major = 0, minor = 0;
+        syncAvailable = X11Symbols::getInstance()->xSyncQueryExtension (display, &eventBase, &errorBase)
+                     && X11Symbols::getInstance()->xSyncInitialize (display, &major, &minor);
+    }
+
     initialisePointerMap();
     updateModifierMappings();
     initialiseXSettings();
@@ -4112,6 +4139,8 @@ void XWindowSystem::handleConfigureNotifyEvent (LinuxComponentPeer* peer, XConfi
 {
     // If the incoming event serial is smaller than the serial of a move/resize request we sent previously,
     // then we should ignore the incoming event because it will conflict with the pending request.
+    peer->syncConfigureReceived();
+
     if (confEvent.serial < peer->getMoveResizeSerial())
         return;
 
@@ -4130,6 +4159,20 @@ void XWindowSystem::handleConfigureNotifyEvent (LinuxComponentPeer* peer, XConfi
 
     if (confEvent.window == windowH && confEvent.above != 0 && isFrontWindow (windowH))
         peer->handleBroughtToFront();
+
+    // the window manager waits for the new frame: draw it now rather than at the next vblank
+    if (peer->isSyncPending())
+    {
+        peer->performAnyPendingRepaintsNow();
+        peer->answerSyncIfDrawn();
+    }
+}
+
+void XWindowSystem::setSyncCounter (XSyncCounter counter, int64 value) const
+{
+    XWindowSystemUtilities::ScopedXLock xLock;
+    X11Symbols::getInstance()->xSyncSetCounter (display, counter, XSyncValue { (int) (value >> 32), (unsigned int) (value & 0xffffffff) });
+    X11Symbols::getInstance()->xFlush (display);
 }
 
 void XWindowSystem::handleGravityNotify (LinuxComponentPeer* peer) const
@@ -4189,6 +4232,9 @@ bool XWindowSystem::isFullScreen (Window w) const
 
 void XWindowSystem::propertyNotifyEvent (LinuxComponentPeer* peer, const XPropertyEvent& event) const
 {
+    if (event.atom == atoms.windowState)
+        peer->windowStateChanged();
+
     if ((event.atom == atoms.state && isIconic (event.window))
         || (event.atom == atoms.windowState && isHidden (event.window)))
     {
@@ -4245,6 +4291,11 @@ void XWindowSystem::handleClientMessageEvent (LinuxComponentPeer* peer, XClientM
                     }
                 }
             }
+        }
+        else if (atom == atoms.protocolList [XWindowSystemUtilities::Atoms::SYNC_REQUEST])
+        {
+            // the value is answered once the configure that follows has been drawn
+            peer->syncRequested ((int64) (((uint64) (uint32) clientMsg.data.l[3] << 32) | (uint64) (uint32) clientMsg.data.l[2]));
         }
         else if (atom == atoms.protocolList [XWindowSystemUtilities::Atoms::DELETE_WINDOW])
         {

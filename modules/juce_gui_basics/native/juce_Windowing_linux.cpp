@@ -323,13 +323,20 @@ public:
 
     bool isMinimised() const override
     {
-        return XWindowSystem::getInstance()->isMinimised (windowH);
+        // asked on every move or resize of a component (Component::isShowing): the server is asked once, again
+        // only after the window manager changes the window's state
+        if (! minimised.has_value())
+            minimised = XWindowSystem::getInstance()->isMinimised (windowH);
+
+        return *minimised;
     }
 
     bool isShowing() const override
     {
-        return ! XWindowSystem::getInstance()->isMinimised (windowH);
+        return ! isMinimised();
     }
+
+    void windowStateChanged() { minimised.reset(); }
 
     void setFullScreen (bool shouldBeFullScreen) override
     {
@@ -567,6 +574,35 @@ public:
         return moveResizeSerial;
     }
 
+    //==============================================================================
+    // _NET_WM_SYNC_REQUEST: the request comes before the ConfigureNotify it belongs to; its value
+    // goes to the counter once that configure has been handled and nothing is left to repaint.
+    XSyncCounter syncCounter {};
+
+    void syncRequested (int64 value)
+    {
+        syncValue = value;
+        syncConfigured = false;
+    }
+
+    void syncConfigureReceived()
+    {
+        if (syncValue.has_value())
+            syncConfigured = true;
+    }
+
+    bool isSyncPending() const { return syncConfigured; }
+
+    void answerSyncIfDrawn()
+    {
+        if (! syncConfigured || syncCounter == 0 || repainter == nullptr || repainter->hasPendingRepaints())
+            return;
+
+        XWindowSystem::getInstance()->setSyncCounter (syncCounter, *syncValue);
+        syncValue.reset();
+        syncConfigured = false;
+    }
+
 private:
     //==============================================================================
     class LinuxRepaintManager
@@ -595,6 +631,8 @@ private:
         {
             regionsNeedingRepaint.add (area * peer.getPlatformScaleFactor());
         }
+
+        bool hasPendingRepaints() const { return ! regionsNeedingRepaint.isEmpty(); }
 
         void performAnyPendingRepaintsNow()
         {
@@ -753,6 +791,8 @@ private:
 
         if (repainter != nullptr)
             repainter->dispatchDeferredRepaints();
+
+        answerSyncIfDrawn();
     }
 
     void updateVBlankTimer()
@@ -780,11 +820,14 @@ private:
     std::optional<Point<int>> hostScreenPosition;
     ComponentPeer::OptionalBorderSize windowBorder;
     bool fullScreen = false, isAlwaysOnTop = false;
+    mutable std::optional<bool> minimised;
     std::optional<double> scaleFactorOverride;
     double currentScaleFactor = 1.0;
     Array<Component*> glRepaintListeners;
     ScopedWindowAssociation association;
     unsigned long moveResizeSerial = 0;
+    std::optional<int64> syncValue;
+    bool syncConfigured = false;
 
     //==============================================================================
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (LinuxComponentPeer)

@@ -627,6 +627,26 @@ public:
                                          (::Display*, ::Window),
                                          RROutput)
    #endif
+    JUCE_GENERATE_FUNCTION_WITH_DEFAULT (XSyncQueryExtension, xSyncQueryExtension,
+                                         (::Display*, int*, int*),
+                                         Status)
+
+    JUCE_GENERATE_FUNCTION_WITH_DEFAULT (XSyncInitialize, xSyncInitialize,
+                                         (::Display*, int*, int*),
+                                         Status)
+
+    JUCE_GENERATE_FUNCTION_WITH_DEFAULT (XSyncCreateCounter, xSyncCreateCounter,
+                                         (::Display*, XSyncValue),
+                                         XSyncCounter)
+
+    JUCE_GENERATE_FUNCTION_WITH_DEFAULT (XSyncSetCounter, xSyncSetCounter,
+                                         (::Display*, XSyncCounter, XSyncValue),
+                                         Status)
+
+    JUCE_GENERATE_FUNCTION_WITH_DEFAULT (XSyncDestroyCounter, xSyncDestroyCounter,
+                                         (::Display*, XSyncCounter),
+                                         Status)
+
    #if JUCE_USE_XSHM
     JUCE_GENERATE_FUNCTION_WITH_DEFAULT (XShmAttach, xShmAttach,
                                          (::Display*, XShmSegmentInfo*),

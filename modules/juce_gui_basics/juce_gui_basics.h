@@ -378,6 +378,8 @@ namespace juce
    #include <sys/ipc.h>
   #endif
 
+  #include <X11/extensions/sync.h>
+
   #if JUCE_USE_XRENDER
    // If you're missing these headers, you need to install the libxrender-dev and libxcomposite-dev packages
    #include <X11/extensions/Xrender.h>

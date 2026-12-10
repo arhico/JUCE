@@ -235,6 +235,12 @@ bool X11Symbols::loadAllSymbols()
                  makeSymbolBinding (xRRFreeCrtcInfo,             "XRRFreeCrtcInfo"),
                  makeSymbolBinding (xRRGetOutputPrimary,         "XRRGetOutputPrimary"));
    #endif
+    loadSymbols (xextLib,
+                 makeSymbolBinding (xSyncQueryExtension,         "XSyncQueryExtension"),
+                 makeSymbolBinding (xSyncInitialize,             "XSyncInitialize"),
+                 makeSymbolBinding (xSyncCreateCounter,          "XSyncCreateCounter"),
+                 makeSymbolBinding (xSyncSetCounter,             "XSyncSetCounter"),
+                 makeSymbolBinding (xSyncDestroyCounter,         "XSyncDestroyCounter"));
    #if JUCE_USE_XSHM
     loadSymbols (xLib, xextLib,
                  makeSymbolBinding (xShmAttach,                  "XShmAttach"),

@@ -80,7 +80,8 @@ namespace XWindowSystemUtilities
         {
             TAKE_FOCUS = 0,
             DELETE_WINDOW = 1,
-            PING = 2
+            PING = 2,
+            SYNC_REQUEST = 3
         };
 
         Atoms() = default;
@@ -94,7 +95,7 @@ namespace XWindowSystemUtilities
 
         static constexpr unsigned long DndVersion = 5;
 
-        Atom protocols, protocolList[3], changeState, state, userTime, activeWin, pid, windowType, windowState,
+        Atom protocols, protocolList[4], syncRequestCounter, changeState, state, userTime, activeWin, pid, windowType, windowState,
              windowStateHidden, windowStateMaximisedHorz, windowStateMaximisedVert,
              XdndAware, XdndEnter, XdndLeave, XdndPosition, XdndStatus, XdndDrop, XdndFinished, XdndSelection,
              XdndTypeList, XdndActionList, XdndActionDescription, XdndActionCopy, XdndActionPrivate,
@@ -257,6 +258,9 @@ public:
 
     bool isX11Available() const noexcept  { return xIsAvailable; }
 
+    // _NET_WM_SYNC_REQUEST: tells the window manager that the frame for its last configure is drawn
+    void setSyncCounter (XSyncCounter, int64 value) const;
+
     void startHostManagedResize (::Window window,
                                  ResizableBorderComponent::Zone zone);
 
@@ -361,7 +365,7 @@ private:
     static void windowMessageReceive (XEvent&);
 
     //==============================================================================
-    bool xIsAvailable = false;
+    bool xIsAvailable = false, syncAvailable = false;
 
     XWindowSystemUtilities::Atoms atoms;
     ::Display* display = nullptr;
