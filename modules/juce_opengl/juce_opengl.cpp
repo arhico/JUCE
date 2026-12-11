@@ -99,6 +99,10 @@
  #include <EGL/egl.h>
  #include <EGL/eglext.h>
 
+ #if ! JUCE_OPENGL_ES
+  #include <GL/glx.h>
+ #endif
+
 //==============================================================================
 #elif JUCE_MAC
  #include <OpenGL/CGLCurrent.h> // These are both just needed with the 10.5 SDK

@@ -107,6 +107,49 @@ static OpenGLProfile getOpenGLProfile()
    #endif
 }
 
+#if JUCE_LINUX || JUCE_BSD
+
+/*  The API that creates OpenGL contexts on Linux: EGL, or GLX for desktop OpenGL.
+
+    EGL is the default. GLX is chosen when the JUCE_OPENGL_LINUX_API environment variable is
+    "glx", or when the app runs under VirtualGL (vglrun, Bumblebee's optirun), which sets
+    VGL_ISACTIVE: VirtualGL sends GLX to the GPU it renders on, while its EGL front end can't
+    create a context on an X11 display with every driver (NVIDIA 390 falls through to Mesa,
+    which crashes in eglGetPlatformDisplay). JUCE_OPENGL_LINUX_API=egl keeps EGL there.
+*/
+enum class LinuxGLBackend
+{
+    egl,
+    glx
+};
+
+static LinuxGLBackend getLinuxGLBackend()
+{
+   #if JUCE_OPENGL_ES
+    return LinuxGLBackend::egl;
+   #else
+    static const auto backend = std::invoke ([]
+    {
+        const auto requested = SystemStats::getEnvironmentVariable ("JUCE_OPENGL_LINUX_API", {}).trim();
+
+        if (requested.equalsIgnoreCase ("glx"))
+            return LinuxGLBackend::glx;
+
+        if (requested.equalsIgnoreCase ("egl"))
+            return LinuxGLBackend::egl;
+
+        if (SystemStats::getEnvironmentVariable ("VGL_ISACTIVE", {}) == "1")
+            return LinuxGLBackend::glx;
+
+        return LinuxGLBackend::egl;
+    });
+
+    return backend;
+   #endif
+}
+
+#endif
+
 #if JUCE_ANDROID || JUCE_LINUX || JUCE_BSD
 
 struct EGLHelpers
@@ -320,6 +363,11 @@ void* OpenGLHelpers::getExtensionFunction (const char* functionName)
    #if JUCE_WINDOWS
     return (void*) wglGetProcAddress (functionName);
    #elif JUCE_LINUX || JUCE_BSD
+    #if ! JUCE_OPENGL_ES
+     if (getLinuxGLBackend() == LinuxGLBackend::glx)
+         return (void*) glXGetProcAddress ((const GLubyte*) functionName);
+    #endif
+
     return (void*) eglGetProcAddress (functionName);
    #else
     static void* handle = dlopen (nullptr, RTLD_LAZY);

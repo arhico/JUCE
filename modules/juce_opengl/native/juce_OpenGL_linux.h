@@ -54,6 +54,9 @@ void juce_LinuxRemoveRepaintListener (ComponentPeer*, Component* dummy);
 
 bool OpenGLHelpers::isOpenGLES()
 {
+    if (getLinuxGLBackend() == LinuxGLBackend::glx)
+        return false;
+
     return eglQueryAPI() == EGL_OPENGL_ES_API;
 }
 
@@ -93,42 +96,46 @@ static constexpr EGLSurface nullSurface = EGL_NO_SURFACE;
 JUCE_END_IGNORE_WARNINGS_GCC_LIKE
 
 //==============================================================================
-class OpenGLContext::NativeContext
+/*  The part of a native context that depends on the API creating it (see getLinuxGLBackend()):
+    the framebuffer config, the context and the surface it draws to. The NativeContext owns the
+    X window both of them draw into.
+*/
+struct LinuxGLSurfaceContext
 {
-private:
-    struct DummyComponent  : public Component
-    {
-        explicit DummyComponent (NativeContext& nativeParentContext)
-            : native (nativeParentContext)
-        {
-        }
+    virtual ~LinuxGLSurfaceContext() = default;
 
-        void handleCommandMessage (int commandId) override
-        {
-            if (commandId == 0)
-                native.triggerRepaint();
-        }
+    /*  Chooses a framebuffer config for the pixel format, on the message thread.
+        Returns the visual of the config, or nullopt when the API can't serve this display.
+    */
+    virtual std::optional<std::tuple<Visual*, int>> chooseConfig (const OpenGLPixelFormat&, bool useMultisampling) = 0;
 
-        NativeContext& native;
-    };
+    // Called on the render thread
+    virtual bool createContext (Window, void* contextToShareWith) = 0;
+    virtual void destroyContext() = 0;
+    virtual bool makeActive() const = 0;
+    virtual bool isActive() const = 0;
+    virtual void swapBuffers() = 0;
+    virtual void setSwapInterval (int numFramesPerSwap) = 0;
+    virtual void* getRawContext() const = 0;
+};
 
-    using PtrEGLContext = EGLHelpers::PtrEGLContext;
-    using PtrEGLSurface = EGLHelpers::PtrEGLSurface;
-
+//==============================================================================
+class EGLSurfaceContext final : public LinuxGLSurfaceContext
+{
 public:
-    NativeContext (Component& comp,
-                   const OpenGLPixelFormat& cPixelFormat,
-                   void* shareContext,
-                   bool useMultisamplingIn,
-                   API apiIn,
-                   Version versionIn,
-                   Profile profileIn)
-        : component (comp),
-          contextToShareWith (shareContext),
-          dummy (*this),
-          api (apiIn),
-          version (versionIn),
-          profile (profileIn)
+    EGLSurfaceContext (::Display* displayIn, OpenGLAPI apiIn, OpenGLVersion versionIn, OpenGLProfile profileIn)
+        : display (displayIn), api (apiIn), version (versionIn), profile (profileIn) {}
+
+    ~EGLSurfaceContext() override
+    {
+        eglSurface.reset();
+        renderContext.reset();
+
+        if (eglDisplay != nullDisplay)
+            eglTerminate (eglDisplay);
+    }
+
+    std::optional<std::tuple<Visual*, int>> chooseConfig (const OpenGLPixelFormat& format, bool useMultisampling) override
     {
         const auto* ext = eglQueryString (nullDisplay, EGL_EXTENSIONS);
 
@@ -137,7 +144,7 @@ public:
             // JUCE needs the EGL implementation to support at least the X11
             // platform extension.
             jassertfalse;
-            return;
+            return {};
         }
 
         const auto platformDisplayToken = std::invoke ([&]() -> std::optional<EGLenum>
@@ -157,63 +164,376 @@ public:
             // If this EGL implementation doesn't support X11, things would break
             // when we tried to pass an X11 display/window/etc. into EGL functions.
             jassertfalse;
-            return;
+            return {};
         }
-
-        display = XWindowSystem::getInstance()->getDisplay();
-
-        XWindowSystemUtilities::ScopedXLock xLock;
-
-        X11Symbols::getInstance()->xSync (display, False);
 
         eglDisplay = eglGetPlatformDisplay (*platformDisplayToken, display, nullptr);
 
         if (eglDisplay == nullDisplay)
-            return;
+            return {};
 
         {
             EGLint major = 0, minor = 0;
 
             if (! eglInitialize (eglDisplay, &major, &minor))
-                return;
+                return {};
         }
 
         const EGLint optionalAttribs[]
         {
-            EGL_SAMPLE_BUFFERS, useMultisamplingIn ? 1 : 0,
-            EGL_SAMPLES,        cPixelFormat.multisamplingLevel
+            EGL_SAMPLE_BUFFERS, useMultisampling ? 1 : 0,
+            EGL_SAMPLES,        format.multisamplingLevel
         };
 
-        if (! tryChooseConfig (cPixelFormat, optionalAttribs) && ! tryChooseConfig (cPixelFormat, {}))
-            return;
+        if (! tryChooseConfig (format, optionalAttribs) && ! tryChooseConfig (format, {}))
+            return {};
 
         EGLint nativeVisualId = 0;
         eglGetConfigAttrib (eglDisplay, eglConfig, EGL_NATIVE_VISUAL_ID, &nativeVisualId);
+
+        XVisualInfo visualInfo{};
+        visualInfo.visualid = (VisualID) nativeVisualId;
+        int numVisuals = 0;
+        auto xVisualInfo = makeXFreePtr (X11Symbols::getInstance()->xGetVisualInfo (display,
+                                                                                    VisualIDMask,
+                                                                                    &visualInfo,
+                                                                                    &numVisuals));
+
+        if (xVisualInfo != nullptr && numVisuals > 0)
+            return std::tuple { xVisualInfo->visual, xVisualInfo->depth };
+
+        return std::tuple { DefaultVisual (display, DefaultScreen (display)),
+                            DefaultDepth  (display, DefaultScreen (display)) };
+    }
+
+    bool createContext (Window window, void* contextToShareWith) override
+    {
+        renderContext = EGLHelpers::initEGLContext (api, version, profile, eglDisplay, eglConfig, contextToShareWith);
+
+        if (renderContext == nullptr)
+            return false;
+
+        embeddedWindow = window;
+        eglSurface = PtrEGLSurface { eglCreatePlatformWindowSurface (eglDisplay,
+                                                                     eglConfig,
+                                                                     &embeddedWindow,
+                                                                     nullptr),
+                                     eglDisplay };
+
+        return eglSurface != nullptr;
+    }
+
+    void destroyContext() override
+    {
+        renderContext.reset();
+        eglSurface.reset();
+    }
+
+    bool makeActive() const override
+    {
+        return renderContext != nullptr
+                 && eglSurface != nullptr
+                 && eglMakeCurrent (eglDisplay, eglSurface.get(), eglSurface.get(), renderContext.get());
+    }
+
+    bool isActive() const override
+    {
+        return eglGetCurrentContext() == renderContext.get() && renderContext != nullptr;
+    }
+
+    static void deactivateCurrentContext()
+    {
+        const auto currentDisplay = eglGetCurrentDisplay();
+
+        if (currentDisplay != nullDisplay)
+            eglMakeCurrent (currentDisplay, nullSurface, nullSurface, nullContext);
+    }
+
+    void swapBuffers() override
+    {
+        eglSwapBuffers (eglDisplay, eglSurface.get());
+    }
+
+    void setSwapInterval (int numFramesPerSwap) override
+    {
+        eglSwapInterval (eglDisplay, numFramesPerSwap);
+    }
+
+    void* getRawContext() const override        { return renderContext.get(); }
+
+private:
+    using PtrEGLContext = EGLHelpers::PtrEGLContext;
+    using PtrEGLSurface = EGLHelpers::PtrEGLSurface;
+
+    bool tryChooseConfig (const OpenGLPixelFormat& format, Span<const EGLint> optionalAttribs)
+    {
+        std::vector<EGLint> allAttribs
+        {
+            EGL_SURFACE_TYPE,    EGL_WINDOW_BIT,
+            EGL_RENDERABLE_TYPE, api == OpenGLAPI::openGLES ? EGL_OPENGL_ES2_BIT : EGL_OPENGL_BIT,
+            EGL_RED_SIZE,        format.redBits,
+            EGL_GREEN_SIZE,      format.greenBits,
+            EGL_BLUE_SIZE,       format.blueBits,
+            EGL_ALPHA_SIZE,      format.alphaBits,
+            EGL_DEPTH_SIZE,      format.depthBufferBits,
+            EGL_STENCIL_SIZE,    format.stencilBufferBits,
+        };
+
+        allAttribs.insert (allAttribs.end(), optionalAttribs.begin(), optionalAttribs.end());
+
+        allAttribs.push_back (EGL_NONE);
+
+        EGLint numConfigs = 0;
+        return eglChooseConfig (eglDisplay, allAttribs.data(), &eglConfig, 1, &numConfigs) && numConfigs > 0;
+    }
+
+    ::Display* display = nullptr;
+    EGLDisplay eglDisplay = nullDisplay;
+    EGLConfig eglConfig = nullptr;
+    PtrEGLContext renderContext;
+    PtrEGLSurface eglSurface;
+    Window embeddedWindow = {};
+
+    OpenGLAPI api{};
+    OpenGLVersion version{};
+    OpenGLProfile profile{};
+};
+
+//==============================================================================
+#if ! JUCE_OPENGL_ES
+
+class GLXSurfaceContext final : public LinuxGLSurfaceContext
+{
+public:
+    GLXSurfaceContext (::Display* displayIn, OpenGLVersion versionIn, OpenGLProfile profileIn)
+        : display (displayIn), version (versionIn), profile (profileIn) {}
+
+    ~GLXSurfaceContext() override
+    {
+        destroyContext();
+    }
+
+    std::optional<std::tuple<Visual*, int>> chooseConfig (const OpenGLPixelFormat& format, bool useMultisampling) override
+    {
+        const std::vector<int> optionalAttribs
+        {
+            GLX_SAMPLE_BUFFERS, useMultisampling ? 1 : 0,
+            GLX_SAMPLES,        format.multisamplingLevel
+        };
+
+        if (! tryChooseConfig (format, optionalAttribs) && ! tryChooseConfig (format, {}))
+            return {};
+
+        auto visualInfo = makeXFreePtr (glXGetVisualFromFBConfig (display, *bestConfig));
+
+        if (visualInfo == nullptr)
+            return {};
+
+        return std::tuple { visualInfo->visual, visualInfo->depth };
+    }
+
+    bool createContext (Window window, void* contextToShareWith) override
+    {
+        XWindowSystemUtilities::ScopedXLock xLock;
+
+        using CreateContextAttribs = GLXContext (*) (::Display*, GLXFBConfig, GLXContext, Bool, const int*);
+
+        if (const auto createContextAttribs = (CreateContextAttribs) glXGetProcAddress ((const GLubyte*) "glXCreateContextAttribsARB"))
+        {
+           #if JUCE_DEBUG
+            constexpr int contextFlags = GLX_CONTEXT_DEBUG_BIT_ARB;
+           #else
+            constexpr int contextFlags = 0;
+           #endif
+
+            std::vector<int> attribs { GLX_CONTEXT_FLAGS_ARB, contextFlags };
+
+            if (version != OpenGLVersion{})
+            {
+                attribs.insert (attribs.end(),
+                {
+                    GLX_CONTEXT_MAJOR_VERSION_ARB, version.major,
+                    GLX_CONTEXT_MINOR_VERSION_ARB, version.minor,
+                    GLX_CONTEXT_PROFILE_MASK_ARB,  profile == OpenGLProfile::core ? GLX_CONTEXT_CORE_PROFILE_BIT_ARB
+                                                                                  : GLX_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB,
+                });
+            }
+
+            attribs.push_back (None);
+
+            renderContext = createContextAttribs (display, *bestConfig, (GLXContext) contextToShareWith, True, attribs.data());
+        }
+
+        if (renderContext == nullptr)
+            renderContext = glXCreateNewContext (display, *bestConfig, GLX_RGBA_TYPE, (GLXContext) contextToShareWith, True);
+
+        if (renderContext == nullptr)
+            return false;
+
+        glxWindow = glXCreateWindow (display, *bestConfig, window, nullptr);
+        return glxWindow != 0;
+    }
+
+    void destroyContext() override
+    {
+        XWindowSystemUtilities::ScopedXLock xLock;
+
+        if (renderContext != nullptr)
+            glXDestroyContext (display, std::exchange (renderContext, nullptr));
+
+        if (glxWindow != 0)
+            glXDestroyWindow (display, std::exchange (glxWindow, GLXWindow{}));
+    }
+
+    bool makeActive() const override
+    {
+        XWindowSystemUtilities::ScopedXLock xLock;
+        return renderContext != nullptr
+                 && glXMakeContextCurrent (display, glxWindow, glxWindow, renderContext);
+    }
+
+    bool isActive() const override
+    {
+        return glXGetCurrentContext() == renderContext && renderContext != nullptr;
+    }
+
+    static void deactivateCurrentContext()
+    {
+        if (auto* currentDisplay = glXGetCurrentDisplay())
+        {
+            XWindowSystemUtilities::ScopedXLock xLock;
+            glXMakeContextCurrent (currentDisplay, None, None, nullptr);
+        }
+    }
+
+    void swapBuffers() override
+    {
+        glXSwapBuffers (display, glxWindow);
+    }
+
+    void setSwapInterval (int numFramesPerSwap) override
+    {
+        using SwapIntervalEXT = void (*) (::Display*, GLXDrawable, int);
+
+        if (const auto swapInterval = (SwapIntervalEXT) glXGetProcAddress ((const GLubyte*) "glXSwapIntervalEXT"))
+        {
+            XWindowSystemUtilities::ScopedXLock xLock;
+            swapInterval (display, glxWindow, numFramesPerSwap);
+        }
+    }
+
+    void* getRawContext() const override        { return renderContext; }
+
+private:
+    bool tryChooseConfig (const OpenGLPixelFormat& format, const std::vector<int>& optionalAttribs)
+    {
+        std::vector<int> allAttribs
+        {
+            GLX_X_RENDERABLE,     True,
+            GLX_DRAWABLE_TYPE,    GLX_WINDOW_BIT,
+            GLX_RENDER_TYPE,      GLX_RGBA_BIT,
+            GLX_DOUBLEBUFFER,     True,
+            GLX_RED_SIZE,         format.redBits,
+            GLX_GREEN_SIZE,       format.greenBits,
+            GLX_BLUE_SIZE,        format.blueBits,
+            GLX_ALPHA_SIZE,       format.alphaBits,
+            GLX_DEPTH_SIZE,       format.depthBufferBits,
+            GLX_STENCIL_SIZE,     format.stencilBufferBits,
+            GLX_ACCUM_RED_SIZE,   format.accumulationBufferRedBits,
+            GLX_ACCUM_GREEN_SIZE, format.accumulationBufferGreenBits,
+            GLX_ACCUM_BLUE_SIZE,  format.accumulationBufferBlueBits,
+            GLX_ACCUM_ALPHA_SIZE, format.accumulationBufferAlphaBits
+        };
+
+        allAttribs.insert (allAttribs.end(), optionalAttribs.begin(), optionalAttribs.end());
+
+        allAttribs.push_back (None);
+
+        int numConfigs = 0;
+        bestConfig = makeXFreePtr (glXChooseFBConfig (display,
+                                                      X11Symbols::getInstance()->xDefaultScreen (display),
+                                                      allAttribs.data(),
+                                                      &numConfigs));
+
+        return numConfigs > 0 && bestConfig != nullptr;
+    }
+
+    ::Display* display = nullptr;
+    std::unique_ptr<GLXFBConfig, XFreeDeleter> bestConfig;
+    GLXContext renderContext = nullptr;
+    GLXWindow glxWindow = {};
+
+    OpenGLVersion version{};
+    OpenGLProfile profile{};
+};
+
+#endif
+
+//==============================================================================
+class OpenGLContext::NativeContext
+{
+private:
+    struct DummyComponent  : public Component
+    {
+        explicit DummyComponent (NativeContext& nativeParentContext)
+            : native (nativeParentContext)
+        {
+        }
+
+        void handleCommandMessage (int commandId) override
+        {
+            if (commandId == 0)
+                native.triggerRepaint();
+        }
+
+        NativeContext& native;
+    };
+
+public:
+    NativeContext (Component& comp,
+                   const OpenGLPixelFormat& cPixelFormat,
+                   void* shareContext,
+                   bool useMultisamplingIn,
+                   API apiIn,
+                   Version versionIn,
+                   Profile profileIn)
+        : component (comp),
+          contextToShareWith (shareContext),
+          dummy (*this)
+    {
+        display = XWindowSystem::getInstance()->getDisplay();
+
+        surfaceContext = std::invoke ([&]() -> std::unique_ptr<LinuxGLSurfaceContext>
+        {
+           #if ! JUCE_OPENGL_ES
+            if (getLinuxGLBackend() == LinuxGLBackend::glx)
+            {
+                // GLX only creates desktop OpenGL contexts
+                jassert (apiIn == OpenGLAPI::openGL);
+                return std::make_unique<GLXSurfaceContext> (display, versionIn, profileIn);
+            }
+           #endif
+
+            return std::make_unique<EGLSurfaceContext> (display, apiIn, versionIn, profileIn);
+        });
+
+        XWindowSystemUtilities::ScopedXLock xLock;
+
+        X11Symbols::getInstance()->xSync (display, False);
+
+        const auto visual = surfaceContext->chooseConfig (cPixelFormat, useMultisamplingIn);
+
+        if (! visual.has_value())
+            return;
+
+        const auto [xVisual, depth] = *visual;
 
         auto* peer = component.getPeer();
         jassert (peer != nullptr);
 
         auto windowH = (Window) peer->getNativeHandle();
 
-        auto [visual, depth] = std::invoke ([this, nativeVisualId]() -> std::tuple<Visual*, int>
-        {
-            XVisualInfo visualInfo{};
-            visualInfo.visualid = (VisualID) nativeVisualId;
-            int numVisuals = 0;
-            auto xVisualInfo = makeXFreePtr (X11Symbols::getInstance()->xGetVisualInfo (display,
-                                                                                        VisualIDMask,
-                                                                                        &visualInfo,
-                                                                                        &numVisuals));
-
-            if (xVisualInfo != nullptr && numVisuals > 0)
-                return { xVisualInfo->visual,
-                         xVisualInfo->depth };
-
-            return { DefaultVisual (display, DefaultScreen (display)),
-                     DefaultDepth  (display, DefaultScreen (display)) };
-        });
-
-        auto colourMap = X11Symbols::getInstance()->xCreateColormap (display, windowH, visual, AllocNone);
+        auto colourMap = X11Symbols::getInstance()->xCreateColormap (display, windowH, xVisual, AllocNone);
 
         XSetWindowAttributes swa;
         swa.colormap = colourMap;
@@ -231,7 +551,7 @@ public:
                                                                    0,
                                                                    depth,
                                                                    InputOutput,
-                                                                   visual,
+                                                                   xVisual,
                                                                    CWBorderPixel | CWColormap | CWEventMask,
                                                                    &swa);
 
@@ -249,11 +569,7 @@ public:
 
     ~NativeContext()
     {
-        eglSurface.reset();
-        renderContext.reset();
-
-        if (eglDisplay != nullDisplay)
-            eglTerminate (eglDisplay);
+        surfaceContext.reset();
 
         if (auto* peer = component.getPeer())
         {
@@ -280,18 +596,7 @@ public:
 
     InitResult initialiseOnRenderThread (OpenGLContext& c)
     {
-        renderContext = EGLHelpers::initEGLContext (api, version, profile, eglDisplay, eglConfig, contextToShareWith);
-
-        if (renderContext == nullptr)
-            return InitResult::fatal;
-
-        eglSurface = PtrEGLSurface { eglCreatePlatformWindowSurface (eglDisplay,
-                                                                     eglConfig,
-                                                                     &embeddedWindow,
-                                                                     nullptr),
-                                     eglDisplay };
-
-        if (eglSurface == nullptr)
+        if (! surfaceContext->createContext (embeddedWindow, contextToShareWith))
             return InitResult::fatal;
 
         c.makeActive();
@@ -303,33 +608,35 @@ public:
     {
         context = nullptr;
         deactivateCurrentContext();
-        renderContext.reset();
-        eglSurface.reset();
+        surfaceContext->destroyContext();
     }
 
     bool makeActive() const noexcept
     {
-        return renderContext != nullptr
-                 && eglSurface != nullptr
-                 && eglMakeCurrent (eglDisplay, eglSurface.get(), eglSurface.get(), renderContext.get());
+        return surfaceContext->makeActive();
     }
 
     bool isActive() const noexcept
     {
-        return eglGetCurrentContext() == renderContext.get() && renderContext != nullptr;
+        return surfaceContext->isActive();
     }
 
     static void deactivateCurrentContext()
     {
-        const auto currentDisplay = eglGetCurrentDisplay();
+       #if ! JUCE_OPENGL_ES
+        if (getLinuxGLBackend() == LinuxGLBackend::glx)
+        {
+            GLXSurfaceContext::deactivateCurrentContext();
+            return;
+        }
+       #endif
 
-        if (currentDisplay != nullDisplay)
-            eglMakeCurrent (currentDisplay, nullSurface, nullSurface, nullContext);
+        EGLSurfaceContext::deactivateCurrentContext();
     }
 
     void swapBuffers()
     {
-        eglSwapBuffers (eglDisplay, eglSurface.get());
+        surfaceContext->swapBuffers();
     }
 
     Rectangle<int> getPhysicalBounds() const
@@ -363,13 +670,13 @@ public:
             return true;
 
         swapFrames = numFramesPerSwap;
-        eglSwapInterval (eglDisplay, numFramesPerSwap);
+        surfaceContext->setSwapInterval (numFramesPerSwap);
         return true;
     }
 
     int getSwapInterval() const                 { return swapFrames; }
     bool createdOk() const noexcept             { return constructorDidComplete; }
-    void* getRawContext() const noexcept        { return renderContext.get(); }
+    void* getRawContext() const noexcept        { return surfaceContext->getRawContext(); }
     GLuint getFrameBufferID() const noexcept    { return 0; }
 
     void triggerRepaint()
@@ -385,53 +692,24 @@ public:
     };
 
 private:
-    bool tryChooseConfig (const OpenGLPixelFormat& format, Span<const EGLint> optionalAttribs)
-    {
-        std::vector<EGLint> allAttribs
-        {
-            EGL_SURFACE_TYPE,    EGL_WINDOW_BIT,
-            EGL_RENDERABLE_TYPE, api == OpenGLAPI::openGLES ? EGL_OPENGL_ES2_BIT : EGL_OPENGL_BIT,
-            EGL_RED_SIZE,        format.redBits,
-            EGL_GREEN_SIZE,      format.greenBits,
-            EGL_BLUE_SIZE,       format.blueBits,
-            EGL_ALPHA_SIZE,      format.alphaBits,
-            EGL_DEPTH_SIZE,      format.depthBufferBits,
-            EGL_STENCIL_SIZE,    format.stencilBufferBits,
-        };
-
-        allAttribs.insert (allAttribs.end(), optionalAttribs.begin(), optionalAttribs.end());
-
-        allAttribs.push_back (EGL_NONE);
-
-        EGLint numConfigs = 0;
-        return eglChooseConfig (eglDisplay, allAttribs.data(), &eglConfig, 1, &numConfigs) && numConfigs > 0;
-    }
-
     static constexpr int embeddedWindowEventMask = ExposureMask | StructureNotifyMask;
 
     CriticalSection mutex;
     Component& component;
 
-    EGLDisplay eglDisplay = nullDisplay;
-    PtrEGLContext renderContext;
-    PtrEGLSurface eglSurface;
+    std::unique_ptr<LinuxGLSurfaceContext> surfaceContext;
 
     Window embeddedWindow = {};
 
     std::optional<PeerListener> peerListener;
 
     int swapFrames = 0;
-    EGLConfig eglConfig = nullptr;
     void* contextToShareWith;
 
     OpenGLContext* context = nullptr;
     DummyComponent dummy;
 
     ::Display* display = nullptr;
-
-    API api{};
-    Version version{};
-    Profile profile{};
 
     bool constructorDidComplete = false;
 
@@ -441,6 +719,11 @@ private:
 //==============================================================================
 bool OpenGLHelpers::isContextActive()
 {
+   #if ! JUCE_OPENGL_ES
+    if (getLinuxGLBackend() == LinuxGLBackend::glx)
+        return glXGetCurrentContext() != nullptr;
+   #endif
+
     return eglGetCurrentContext() != nullContext;
 }
 
